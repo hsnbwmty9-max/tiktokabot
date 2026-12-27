@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -11,16 +12,15 @@ import requests
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-# إعدادات سريعة ومستقرة على Render مع الحفاظ على جودة عالية لتيك توك:
-# - تشغيل FFmpeg في Thread منفصل (asyncio.to_thread) حتى لا يجمّد البوت
-# - استخدام -threads 2 و -preset veryfast مع CRF 19 لتوازن ممتاز بين السرعة وجودة H.264
-# - الحفاظ على 1080x1920، 60fps CFR، BT.709، yuv420p، و AAC 48kHz 160k/192k
-# - دعم متغيرات بيئية اختيارية لضبط الجودة أو السرعة دون تعديل الكود
+# إعدادات محسّنة لإصلاح:
+# 1) تعليق الفيديو والغلاف داخل الملف الشخصي في تيك توك -> العودة لـ 1080x1920 مع H.264 High Level 4.2 و faststart
+# 2) تغيّر الألوان -> فحص ما إذا كان المصدر HDR (عبر ffprobe) وتحويله لـ SDR BT.709 بأمان قبل وضع الوسوم
+# 3) بطء المعالجة أو عدم وصول الفيديو للناس -> موازنة البتريت (CRF 20، maxrate 12M) وترك keyframes طبيعية
 TARGET_WIDTH = int(os.getenv("TARGET_WIDTH", "1080"))
 TARGET_HEIGHT = int(os.getenv("TARGET_HEIGHT", "1920"))
 TARGET_FPS = int(os.getenv("TARGET_FPS", "60"))
 FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast")
-FFMPEG_CRF = os.getenv("FFMPEG_CRF", "19")
+FFMPEG_CRF = os.getenv("FFMPEG_CRF", "20")
 VIDEO_MAXRATE = os.getenv("VIDEO_MAXRATE", "12M")
 VIDEO_BUFSIZE = os.getenv("VIDEO_BUFSIZE", "24M")
 AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192k")
@@ -34,6 +34,50 @@ def sanitize_token(raw: str) -> str:
 
 def has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
+
+
+def has_ffprobe() -> bool:
+    return shutil.which("ffprobe") is not None
+
+
+def probe_video_info(input_path: str) -> dict:
+    info = {"is_hdr": False, "duration": None, "width": None, "height": None}
+    if not has_ffprobe():
+        return info
+    try:
+        cmd = [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-select_streams",
+            "v:0",
+            input_path,
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return info
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or []
+        if not streams:
+            return info
+        v = streams[0]
+        color_transfer = (v.get("color_transfer") or "").lower()
+        color_primaries = (v.get("color_primaries") or "").lower()
+        pix_fmt = (v.get("pix_fmt") or "").lower()
+        if color_transfer in ("smpte2084", "arib-std-b67") or color_primaries == "bt2020" or "10" in pix_fmt:
+            info["is_hdr"] = True
+        if v.get("width"):
+            info["width"] = int(v["width"])
+        if v.get("height"):
+            info["height"] = int(v["height"])
+        if v.get("duration"):
+            info["duration"] = int(float(v["duration"]))
+    except Exception:
+        pass
+    return info
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -70,13 +114,38 @@ def keep_alive_loop() -> None:
             print(f"Keep-alive ping failed: {e}")
 
 
-def _build_ffmpeg_cmd(input_path: str, output_path: str, preset: str, crf: str, scale_flag: str) -> list[str]:
-    vf_filter = (
-        f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease:flags={scale_flag},"
-        f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,"
-        f"fps={TARGET_FPS},format=yuv420p"
+def _build_ffmpeg_cmd(
+    input_path: str,
+    output_path: str,
+    width: int,
+    height: int,
+    fps: int,
+    preset: str,
+    crf: str,
+    maxrate: str,
+    bufsize: str,
+    is_hdr: bool,
+    use_zscale: bool,
+) -> list[str]:
+    scale_part = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bilinear,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+        f"fps={fps}"
     )
-    return [
+
+    if is_hdr and use_zscale:
+        vf_filter = (
+            f"{scale_part},"
+            "zscale=t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+            "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        )
+    else:
+        vf_filter = f"{scale_part},format=yuv420p"
+
+    level = "4.2" if fps >= 60 else "4.1"
+
+    cmd = [
         "ffmpeg",
         "-y",
         "-threads",
@@ -96,13 +165,13 @@ def _build_ffmpeg_cmd(input_path: str, output_path: str, preset: str, crf: str, 
         "-crf",
         crf,
         "-maxrate",
-        VIDEO_MAXRATE,
+        maxrate,
         "-bufsize",
-        VIDEO_BUFSIZE,
+        bufsize,
         "-profile:v",
         "high",
         "-level",
-        "4.1",
+        level,
         "-pix_fmt",
         "yuv420p",
         "-color_primaries",
@@ -111,12 +180,10 @@ def _build_ffmpeg_cmd(input_path: str, output_path: str, preset: str, crf: str, 
         "bt709",
         "-colorspace",
         "bt709",
+        "-color_range",
+        "tv",
         "-g",
-        str(TARGET_FPS * 2),
-        "-keyint_min",
-        str(TARGET_FPS * 2),
-        "-sc_threshold",
-        "0",
+        str(fps * 2),
         "-bf",
         "2",
         "-c:a",
@@ -133,46 +200,60 @@ def _build_ffmpeg_cmd(input_path: str, output_path: str, preset: str, crf: str, 
         "+faststart",
         output_path,
     ]
+    return cmd
 
 
-def transcode_for_tiktok_fast_hq(input_path: str, output_path: str) -> tuple[bool, str]:
-    cmd = _build_ffmpeg_cmd(input_path, output_path, FFMPEG_PRESET, FFMPEG_CRF, "bilinear")
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=300,
+def transcode_for_tiktok_fixed(input_path: str, output_path: str) -> tuple[bool, str, dict, str]:
+    info = probe_video_info(input_path)
+    is_hdr = info["is_hdr"]
+
+    attempts = []
+    if is_hdr:
+        # محاولة تحويل ألوان HDR إلى SDR BT.709 عبر zscale أولاً
+        attempts.append((FFMPEG_PRESET, FFMPEG_CRF, True, "مع تحويل HDR->SDR"))
+    attempts.append((FFMPEG_PRESET, FFMPEG_CRF, False, "1080p قياسي"))
+    attempts.append(("ultrafast", "22", False, "بديل سريع خفيف"))
+
+    last_err = ""
+    for preset, crf, use_zscale, note in attempts:
+        cmd = _build_ffmpeg_cmd(
+            input_path,
+            output_path,
+            TARGET_WIDTH,
+            TARGET_HEIGHT,
+            TARGET_FPS,
+            preset,
+            crf,
+            VIDEO_MAXRATE,
+            VIDEO_BUFSIZE,
+            is_hdr,
+            use_zscale,
         )
-        if proc.returncode == 0:
-            return True, ""
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=300,
+            )
+            if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                if os.path.getsize(output_path) <= MAX_FILE_SIZE_BYTES:
+                    return True, note, info, ""
+            last_err = (proc.stderr or "")[-500:]
+        except subprocess.TimeoutExpired:
+            last_err = "انتهت مهلة المعالجة. جرّب مقطعاً أقصر أو قلل TARGET_FPS إلى 30."
+        except Exception as e:
+            last_err = str(e)
 
-        # محاولة احتياطية أسرع وأخف على الذاكرة إذا فشل الترميز الأول
-        fallback_cmd = _build_ffmpeg_cmd(input_path, output_path, "ultrafast", "21", "bilinear")
-        proc2 = subprocess.run(
-            fallback_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=240,
-        )
-        if proc2.returncode == 0:
-            return True, ""
-
-        tail = (proc2.stderr or proc.stderr or "")[-500:]
-        return False, tail
-    except subprocess.TimeoutExpired:
-        return False, "انتهت مهلة المعالجة. جرّب مقطعاً أقصر أو قلل TARGET_FPS إلى 30."
-    except Exception as e:
-        return False, str(e)
+    return False, "", info, last_err
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     await update.message.reply_text(
-        "أرسل لي فيديو (أو ملف MP4) وسأجهّزه بسرعة بجودة عالية لتيك توك (1080x1920، 60fps CFR، BT.709، H.264 High)."
+        "أرسل لي فيديو (أو ملف MP4) وسأجهّزه بإعدادات متوافقة مع تيك توك (1080x1920، 60fps CFR، معالجة ألوان HDR إلى SDR BT.709، وfaststart لمنع تعليق الغلاف)."
     )
 
 
@@ -204,19 +285,23 @@ async def handle_video_or_doc(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    status_msg = await message.reply_text("جاري تنزيل الفيديو...")
+    status_msg = await message.reply_text("جاري تنزيل الفيديو وفحص الألوان...")
 
     in_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
     in_tmp.close()
-    out_tmp = tempfile.NamedTemporaryFile(delete=False, suffix="_tiktok_fast_hq.mp4")
+    out_tmp = tempfile.NamedTemporaryFile(delete=False, suffix="_tiktok_fixed.mp4")
     out_tmp.close()
 
     try:
         tg_file = await context.bot.get_file(media.file_id)
         await tg_file.download_to_drive(custom_path=in_tmp.name)
 
-        await status_msg.edit_text("جاري المعالجة السريعة (1080x1920 @ 60fps CFR)...")
-        ok, err = await asyncio.to_thread(transcode_for_tiktok_fast_hq, in_tmp.name, out_tmp.name)
+        await status_msg.edit_text(
+            f"جاري المعالجة ({TARGET_WIDTH}x{TARGET_HEIGHT} @ {TARGET_FPS}fps CFR • BT.709)..."
+        )
+        ok, note, info, err = await asyncio.to_thread(
+            transcode_for_tiktok_fixed, in_tmp.name, out_tmp.name
+        )
         if not ok or not os.path.exists(out_tmp.name) or os.path.getsize(out_tmp.name) == 0:
             await status_msg.edit_text(f"تعذر تجهيز الفيديو: {err[:280] or 'خطأ غير معروف'}")
             return
@@ -231,8 +316,11 @@ async def handle_video_or_doc(update: Update, context: ContextTypes.DEFAULT_TYPE
         with open(out_tmp.name, "rb") as out_file:
             await message.reply_video(
                 video=out_file,
+                width=TARGET_WIDTH,
+                height=TARGET_HEIGHT,
+                duration=info.get("duration"),
                 supports_streaming=True,
-                caption=f"تم التجهيز: {TARGET_WIDTH}x{TARGET_HEIGHT} • {TARGET_FPS}fps CFR • BT.709 • CRF {FFMPEG_CRF}",
+                caption=f"تم التجهيز: {TARGET_WIDTH}x{TARGET_HEIGHT} • {TARGET_FPS}fps CFR • BT.709 ({note})",
             )
         await status_msg.delete()
     except Exception as e:
@@ -250,7 +338,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message:
         return
     await update.message.reply_text(
-        "أرسل ملف الفيديو مباشرة (وليس رابط تيك توك) لتجهيزه بسرعة وجودة عالية لرفع تيك توك."
+        "أرسل ملف الفيديو مباشرة (وليس رابط تيك توك) لتجهيزه بأفضل توافق مع تيك توك."
     )
 
 
@@ -274,7 +362,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.ALL, handle_video_or_doc))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    print("Bot (TikTok Fast HQ encoder) is running...")
+    print("Bot (TikTok Fixed HQ encoder) is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
