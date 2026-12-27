@@ -12,20 +12,31 @@ import requests
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-# إعدادات محسّنة لإصلاح:
-# 1) تعليق الفيديو والغلاف داخل الملف الشخصي في تيك توك -> العودة لـ 1080x1920 مع H.264 High Level 4.2 و faststart
-# 2) تغيّر الألوان -> فحص ما إذا كان المصدر HDR (عبر ffprobe) وتحويله لـ SDR BT.709 بأمان قبل وضع الوسوم
-# 3) بطء المعالجة أو عدم وصول الفيديو للناس -> موازنة البتريت (CRF 20، maxrate 12M) وترك keyframes طبيعية
+# إعدادات تحسين جودة فيديوهات تيك توك
+# - الإرسال كملف (document) لمنع تيليغرام من إعادة ضغط الفيديو
+# - فلتر lanczos + شحذ خفيف عند التصغير لتفاصيل أوضح
+# - الإطارات حسب المصدر (بدون تكرار الفريمات) مع سقف TARGET_FPS
+# - preset أبطأ لجودة أعلى بنفس الحجم تقريباً
+# - مسار HDR لا يعلّم الفيديو BT.709 إلا إذا تم تحويل الألوان فعلياً
+# - حد التنزيل الصحيح: 20MB عبر Bot API العادي، أو حتى 2GB عبر Local Bot API Server
 TARGET_WIDTH = int(os.getenv("TARGET_WIDTH", "1080"))
 TARGET_HEIGHT = int(os.getenv("TARGET_HEIGHT", "1920"))
-TARGET_FPS = int(os.getenv("TARGET_FPS", "60"))
-FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast")
+MAX_FPS = int(os.getenv("TARGET_FPS", "60"))
+FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "medium")
 FFMPEG_CRF = os.getenv("FFMPEG_CRF", "20")
 VIDEO_MAXRATE = os.getenv("VIDEO_MAXRATE", "12M")
 VIDEO_BUFSIZE = os.getenv("VIDEO_BUFSIZE", "24M")
 AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192k")
 FFMPEG_THREADS = os.getenv("FFMPEG_THREADS", "2")
-MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
+FFMPEG_TIMEOUT = int(os.getenv("FFMPEG_TIMEOUT", "900"))
+LOCAL_BOT_API_URL = os.getenv("LOCAL_BOT_API_URL", "").strip().rstrip("/")
+
+if LOCAL_BOT_API_URL:
+    MAX_INPUT_BYTES = 2000 * 1024 * 1024
+    MAX_OUTPUT_BYTES = 2000 * 1024 * 1024
+else:
+    MAX_INPUT_BYTES = 20 * 1024 * 1024
+    MAX_OUTPUT_BYTES = 50 * 1024 * 1024
 
 
 def sanitize_token(raw: str) -> str:
@@ -40,8 +51,21 @@ def has_ffprobe() -> bool:
     return shutil.which("ffprobe") is not None
 
 
+def _parse_rate(rate: str | None) -> float | None:
+    if not rate or "/" not in rate:
+        return None
+    num, den = rate.split("/", 1)
+    try:
+        n, d = float(num), float(den)
+    except ValueError:
+        return None
+    if d == 0 or n <= 0:
+        return None
+    return n / d
+
+
 def probe_video_info(input_path: str) -> dict:
-    info = {"is_hdr": False, "duration": None, "width": None, "height": None}
+    info = {"is_hdr": False, "duration": None, "width": None, "height": None, "fps": None}
     if not has_ffprobe():
         return info
     try:
@@ -75,9 +99,17 @@ def probe_video_info(input_path: str) -> dict:
             info["height"] = int(v["height"])
         if v.get("duration"):
             info["duration"] = int(float(v["duration"]))
+        info["fps"] = _parse_rate(v.get("avg_frame_rate")) or _parse_rate(v.get("r_frame_rate"))
     except Exception:
         pass
     return info
+
+
+def pick_output_fps(src_fps: float | None) -> int:
+    # لا نكرر الفريمات: نأخذ fps المصدر مقرّباً، بين 24 والسقف
+    if not src_fps:
+        return MAX_FPS
+    return max(24, min(round(src_fps), MAX_FPS))
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -126,11 +158,14 @@ def _build_ffmpeg_cmd(
     bufsize: str,
     is_hdr: bool,
     use_zscale: bool,
+    downscale: bool,
 ) -> list[str]:
+    # شحذ خفيف بعد التصغير فقط، لتعويض النعومة الناتجة عن تقليل الدقة
+    sharpen = ",unsharp=5:5:0.5:5:5:0.0" if downscale else ""
     scale_part = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bilinear,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-        f"fps={fps}"
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+        f"{sharpen},fps={fps}"
     )
 
     if is_hdr and use_zscale:
@@ -156,7 +191,7 @@ def _build_ffmpeg_cmd(
         input_path,
         "-vf",
         vf_filter,
-        "-vsync",
+        "-fps_mode",
         "cfr",
         "-c:v",
         "libx264",
@@ -203,16 +238,28 @@ def _build_ffmpeg_cmd(
     return cmd
 
 
-def transcode_for_tiktok_fixed(input_path: str, output_path: str) -> tuple[bool, str, dict, str]:
+def transcode_for_tiktok(input_path: str, output_path: str) -> tuple[bool, str, dict, str]:
     info = probe_video_info(input_path)
     is_hdr = info["is_hdr"]
+    fps = pick_output_fps(info["fps"])
+    info["out_fps"] = fps
+    downscale = bool(
+        info["width"]
+        and info["height"]
+        and (info["width"] > TARGET_WIDTH or info["height"] > TARGET_HEIGHT)
+    )
 
-    attempts = []
+    # مهم: في HDR لا نعود أبداً لمسار بدون tonemap، لأنه يعطي ألواناً مزاحة
     if is_hdr:
-        # محاولة تحويل ألوان HDR إلى SDR BT.709 عبر zscale أولاً
-        attempts.append((FFMPEG_PRESET, FFMPEG_CRF, True, "مع تحويل HDR->SDR"))
-    attempts.append((FFMPEG_PRESET, FFMPEG_CRF, False, "1080p قياسي"))
-    attempts.append(("ultrafast", "22", False, "بديل سريع خفيف"))
+        attempts = [
+            (FFMPEG_PRESET, FFMPEG_CRF, True, "HDR إلى SDR"),
+            ("faster", "22", True, "HDR إلى SDR، بديل أسرع"),
+        ]
+    else:
+        attempts = [
+            (FFMPEG_PRESET, FFMPEG_CRF, False, "قياسي"),
+            ("faster", "22", False, "بديل أسرع"),
+        ]
 
     last_err = ""
     for preset, crf, use_zscale, note in attempts:
@@ -221,13 +268,14 @@ def transcode_for_tiktok_fixed(input_path: str, output_path: str) -> tuple[bool,
             output_path,
             TARGET_WIDTH,
             TARGET_HEIGHT,
-            TARGET_FPS,
+            fps,
             preset,
             crf,
             VIDEO_MAXRATE,
             VIDEO_BUFSIZE,
             is_hdr,
             use_zscale,
+            downscale,
         )
         try:
             proc = subprocess.run(
@@ -235,14 +283,16 @@ def transcode_for_tiktok_fixed(input_path: str, output_path: str) -> tuple[bool,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=300,
+                timeout=FFMPEG_TIMEOUT,
             )
             if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                if os.path.getsize(output_path) <= MAX_FILE_SIZE_BYTES:
+                if os.path.getsize(output_path) <= MAX_OUTPUT_BYTES:
                     return True, note, info, ""
-            last_err = (proc.stderr or "")[-500:]
+                last_err = "الناتج أكبر من الحد المسموح للإرسال."
+            else:
+                last_err = (proc.stderr or "")[-500:]
         except subprocess.TimeoutExpired:
-            last_err = "انتهت مهلة المعالجة. جرّب مقطعاً أقصر أو قلل TARGET_FPS إلى 30."
+            last_err = "انتهت مهلة المعالجة. جرّب مقطعاً أقصر."
         except Exception as e:
             last_err = str(e)
 
@@ -253,7 +303,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not update.message:
         return
     await update.message.reply_text(
-        "أرسل لي فيديو (أو ملف MP4) وسأجهّزه بإعدادات متوافقة مع تيك توك (1080x1920، 60fps CFR، معالجة ألوان HDR إلى SDR BT.709، وfaststart لمنع تعليق الغلاف)."
+        "أرسل لي فيديو (أو ملف MP4) وسأجهّزه بإعدادات متوافقة مع تيك توك (1080x1920، فريمات حسب المصدر حتى 60fps، معالجة ألوان HDR إلى SDR BT.709، وfaststart). "
+        "سأرسله لك كملف بدون إعادة ضغط من تيليغرام."
     )
 
 
@@ -279,9 +330,10 @@ async def handle_video_or_doc(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     file_size = getattr(media, "file_size", None) or 0
-    if file_size > MAX_FILE_SIZE_BYTES:
+    if file_size > MAX_INPUT_BYTES:
+        limit_mb = MAX_INPUT_BYTES // (1024 * 1024)
         await message.reply_text(
-            "حجم الفيديو أكبر من الحد المسموح للبوت (50MB). أرسل مقطعاً أقصر أو بضغط أقل."
+            f"حجم الفيديو أكبر من الحد المسموح للبوت ({limit_mb}MB). أرسل مقطعاً أقصر أو بضغط أقل."
         )
         return
 
@@ -296,31 +348,24 @@ async def handle_video_or_doc(update: Update, context: ContextTypes.DEFAULT_TYPE
         tg_file = await context.bot.get_file(media.file_id)
         await tg_file.download_to_drive(custom_path=in_tmp.name)
 
-        await status_msg.edit_text(
-            f"جاري المعالجة ({TARGET_WIDTH}x{TARGET_HEIGHT} @ {TARGET_FPS}fps CFR • BT.709)..."
-        )
+        await status_msg.edit_text(f"جاري المعالجة ({TARGET_WIDTH}x{TARGET_HEIGHT} • BT.709)...")
         ok, note, info, err = await asyncio.to_thread(
-            transcode_for_tiktok_fixed, in_tmp.name, out_tmp.name
+            transcode_for_tiktok, in_tmp.name, out_tmp.name
         )
         if not ok or not os.path.exists(out_tmp.name) or os.path.getsize(out_tmp.name) == 0:
             await status_msg.edit_text(f"تعذر تجهيز الفيديو: {err[:280] or 'خطأ غير معروف'}")
             return
 
-        if os.path.getsize(out_tmp.name) > MAX_FILE_SIZE_BYTES:
-            await status_msg.edit_text(
-                "الفيديو بعد التجهيز تجاوز 50MB ولم أتمكن من إرساله عبر تيليغرام."
-            )
-            return
-
-        await status_msg.edit_text("جاري إرسال الفيديو...")
+        await status_msg.edit_text("جاري إرسال الملف...")
+        fps = info.get("out_fps", MAX_FPS)
         with open(out_tmp.name, "rb") as out_file:
-            await message.reply_video(
-                video=out_file,
-                width=TARGET_WIDTH,
-                height=TARGET_HEIGHT,
-                duration=info.get("duration"),
-                supports_streaming=True,
-                caption=f"تم التجهيز: {TARGET_WIDTH}x{TARGET_HEIGHT} • {TARGET_FPS}fps CFR • BT.709 ({note})",
+            await message.reply_document(
+                document=out_file,
+                filename=f"tiktok_{TARGET_WIDTH}x{TARGET_HEIGHT}_{fps}fps.mp4",
+                caption=(
+                    f"تم التجهيز: {TARGET_WIDTH}x{TARGET_HEIGHT} • {fps}fps CFR • BT.709 ({note})\n"
+                    "هذا الملف مرسل بدون إعادة ضغط من تيليغرام، ارفعه على تيك توك مباشرة."
+                ),
             )
         await status_msg.delete()
     except Exception as e:
@@ -350,19 +395,26 @@ def main() -> None:
     threading.Thread(target=start_health_server, daemon=True).start()
     threading.Thread(target=keep_alive_loop, daemon=True).start()
 
-    app = (
+    builder = (
         Application.builder()
         .token(bot_token)
         .read_timeout(180)
         .write_timeout(180)
         .connect_timeout(60)
-        .build()
     )
+    if LOCAL_BOT_API_URL:
+        builder = (
+            builder.base_url(f"{LOCAL_BOT_API_URL}/bot")
+            .base_file_url(f"{LOCAL_BOT_API_URL}/file/bot")
+            .local_mode(True)
+        )
+    app = builder.build()
+
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.ALL, handle_video_or_doc))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    print("Bot (TikTok Fixed HQ encoder) is running...")
+    print("Bot (TikTok Fixed HQ encoder v2) is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
