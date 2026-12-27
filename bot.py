@@ -1,6 +1,10 @@
 import os
 import re
 import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import requests
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
@@ -43,6 +47,40 @@ def build_downloader() -> TikTokDownloader:
 
 
 DOWNLOADER = build_downloader()
+
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    port = int(os.getenv("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    print(f"Health server running on port {port}...")
+    server.serve_forever()
+
+
+def keep_alive_loop() -> None:
+    url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if not url:
+        print("RENDER_EXTERNAL_URL غير مضبوط، تم تخطي التنشيط الذاتي.")
+        return
+
+    interval = 10 * 60  # 10 دقائق
+    while True:
+        time.sleep(interval)
+        try:
+            requests.get(url, timeout=15)
+            print("Keep-alive ping sent.")
+        except Exception as e:
+            print(f"Keep-alive ping failed: {e}")
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -130,6 +168,9 @@ def main() -> None:
     bot_token = os.getenv("BOT_TOKEN", "").strip()
     if not bot_token:
         raise RuntimeError("يرجى تعيين BOT_TOKEN في المتغيرات البيئية.")
+
+    threading.Thread(target=start_health_server, daemon=True).start()
+    threading.Thread(target=keep_alive_loop, daemon=True).start()
 
     app = Application.builder().token(bot_token).build()
     app.add_handler(CommandHandler("start", start_command))
