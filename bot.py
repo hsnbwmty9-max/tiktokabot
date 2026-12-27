@@ -22,13 +22,13 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 TARGET_WIDTH = int(os.getenv("TARGET_WIDTH", "1080"))
 TARGET_HEIGHT = int(os.getenv("TARGET_HEIGHT", "1920"))
 MAX_FPS = int(os.getenv("TARGET_FPS", "60"))
-FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "medium")
+FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast")
 FFMPEG_CRF = os.getenv("FFMPEG_CRF", "20")
 VIDEO_MAXRATE = os.getenv("VIDEO_MAXRATE", "12M")
 VIDEO_BUFSIZE = os.getenv("VIDEO_BUFSIZE", "24M")
 AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192k")
-FFMPEG_THREADS = os.getenv("FFMPEG_THREADS", "2")
-FFMPEG_TIMEOUT = int(os.getenv("FFMPEG_TIMEOUT", "900"))
+FFMPEG_THREADS = os.getenv("FFMPEG_THREADS", "0")
+FFMPEG_TIMEOUT = int(os.getenv("FFMPEG_TIMEOUT", "300"))
 LOCAL_BOT_API_URL = os.getenv("LOCAL_BOT_API_URL", "").strip().rstrip("/")
 
 if LOCAL_BOT_API_URL:
@@ -191,8 +191,6 @@ def _build_ffmpeg_cmd(
         input_path,
         "-vf",
         vf_filter,
-        "-fps_mode",
-        "cfr",
         "-c:v",
         "libx264",
         "-preset",
